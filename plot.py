@@ -41,8 +41,9 @@ def film_gamma_density(x, d_min, middle_gray_output):
 def film_s_curve_density(x, d_min, middle_gray_output, toe_strength, shoulder_strength):
     base = film_gamma_density(x, d_min, middle_gray_output)
     if toe_strength == 0.0 and shoulder_strength == 0.0: return base
-    compressed = d_min + (1.0 - d_min) * (x / (x + 0.15))
-    bf_sh = np.power(x, 2.0)
+    compressed = d_min + (1.0 - d_min) * (x / (x + 0.3))  # Stronger compression to prevent >1.0
+    # Smooth shoulder transition using sigmoid-like curve
+    bf_sh = 1.0 / (1.0 + np.exp(-8.0 * (x - 0.6)))  # Smooth transition starting around 0.6 (153/255)
     shoulder_blend = base * (1.0 - shoulder_strength * bf_sh) + compressed * (shoulder_strength * bf_sh)
     bf_toe = np.power(1.0 - x, 2.0)
     final = shoulder_blend * (1.0 - toe_strength * bf_toe) + base * (toe_strength * bf_toe)
@@ -61,21 +62,28 @@ def density_to_8bit(density, d_min=d_min_global, d_max=d_max_global):
 def apply_film_tone_curve(scene_linear, dmin, toe_strength, shoulder_strength):
     """Film projection model: Scene Linear -> Film Density -> Transmission (10^-density)"""
     
-    # Step 1: Scene linear to film density (using your existing film model)
+    # Step 1: Scene linear to film density (using your existing film model)  
     film_density = film_s_curve_density(scene_linear, dmin, TARGET_MID_GRAY_OUT, toe_strength, shoulder_strength)
     
     # Step 2: Film projection transmission: 10^(-density)
     transmission = np.power(10.0, -film_density)
     
-    # Step 3: Normalize so that middle gray (0.18) maps to 0.18 output (45.9/255)
-    # Find what 0.18 input currently maps to
+    # Step 3: Always preserve middle gray, but compress highlights if needed
     mg_input_idx = np.abs(scene_linear - MIDDLE_GRAY_INPUT).argmin()
     current_mg_output = transmission[mg_input_idx]
     
-    # Scale transmission so 0.18 input -> 0.18 output
     if current_mg_output > 0:
+        # Always scale to get middle gray right
         scale_factor = MIDDLE_GRAY_INPUT / current_mg_output
         transmission = transmission * scale_factor
+        
+        # If highlights exceed 1.0, apply smooth global compression 
+        max_val = np.max(transmission)
+        if max_val > 1.0:
+            # Apply smooth compression to entire curve to bring max down to ~0.95
+            # Using: y = x / (1 + (x-1)*compression_factor) 
+            compression = (max_val - 0.95) / max_val  # How much compression needed
+            transmission = transmission / (1.0 + np.maximum(transmission - 0.8, 0.0) * compression)
     
     return transmission
 
@@ -144,11 +152,18 @@ def update_sliders(val):
     shoulder = s_shoulder.val
     
     # Create tone mapping from scene linear -> brightness
-    # Apply film-style tone curve directly to scene linear input
     y_tone_mapped = apply_film_tone_curve(x_model_linear, dmin, toe, shoulder)
     
-    # Red curve always shows tone mapped brightness (final result)
-    red_line.set_ydata(y_tone_mapped)
+    # Scale red curve based on current view mode
+    if is_brightness_view:
+        # Convert to 0-255 range for brightness view
+        y_tone_mapped_display = y_tone_mapped * 255.0
+    else:
+        # Keep as 0-1 range for density view
+        y_tone_mapped_display = y_tone_mapped
+    
+    # Red curve shows tone mapped result
+    red_line.set_ydata(y_tone_mapped_display)
     
     # Calculate and display gamma value
     if TARGET_MID_GRAY_OUT > dmin:
